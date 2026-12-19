@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup>
+<TargetFramework>net9.0-windows</TargetFramework>
+<UseWindowsForms>true</UseWindowsForms>
+<OutputType>WinExe</OutputType>
+<ImplicitUsings>enable</ImplicitUsings>
+<ApplicationIcon>Images/Icon.ico</ApplicationIcon>
+</PropertyGroup>
+<ItemGroup>
+<PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.11"/>
+<ProjectReference Include="../WSUniversalLib/WSUniversalLib.csproj"/>
+<None Update="Images/**/*;Store.db" CopyToOutputDirectory="PreserveNewest"/>
+</ItemGroup>
+</Project>
