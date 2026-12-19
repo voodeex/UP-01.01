@@ -1,10 +1,12 @@
-using Microsoft.Data.Sqlite;
+using Microsoft.Data.SqlClient;
 using System.Data;
 using WSUniversalLib;
 
 class Store : Form
 {
-    static SqliteConnection db;
+    static SqlConnection db;
+    static SqlTransaction transaction;
+    const string Database = "ObuvDemo";
     static string shots;
     static readonly Color green = Color.FromArgb(127, 255, 0);
     static readonly Color accent = Color.FromArgb(0, 250, 154);
@@ -24,19 +26,26 @@ class Store : Form
         try
         {
             shots = args.Length == 2 && args[0] == "--test" ? Path.GetFullPath(args[1]) : null;
-            db = new SqliteConnection("Data Source=Store.db;Mode=ReadWrite;Foreign Keys=True");
-            db.Open();
-            if (shots != null)
+            string server = Environment.GetEnvironmentVariable("OBUV_SERVER") ?? @".\SQLEXPRESS";
+            var settings = new SqlConnectionStringBuilder
             {
-                using var source = db;
-                db = new SqliteConnection("Data Source=:memory:;Foreign Keys=True");
-                db.Open();
-                source.BackupDatabase(db);
+                DataSource = server,
+                InitialCatalog = shots == null ? Database : "master",
+                IntegratedSecurity = true,
+                TrustServerCertificate = true,
+                ConnectTimeout = 8,
+                Pooling = false
+            };
+            using var connection = new SqlConnection(settings.ConnectionString);
+            db = connection;
+            db.Open();
+            if (shots == null)
+            {
+                using var window = new Store();
+                window.Login();
+                Application.Run(window);
             }
-            using var window = new Store();
-            window.Login();
-            if (shots == null) Application.Run(window);
-            else window.Check();
+            else RunTests();
         }
         catch (Exception e)
         {
@@ -48,6 +57,7 @@ class Store : Form
     static DataTable Query(string sql, params object[] values)
     {
         using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = sql;
         for (int i = 0; i < values.Length; i++) cmd.Parameters.AddWithValue("@p" + i, values[i] ?? DBNull.Value);
         using var reader = cmd.ExecuteReader();
@@ -125,7 +135,7 @@ class Store : Form
     }
     bool Authenticate(string login, string password)
     {
-        var users = Query("SELECT * FROM UserAccount WHERE Login=@p0 AND Password=@p1", login.Trim(), password);
+        var users = Query("SELECT * FROM UserAccount WHERE Login=@p0 AND Password=@p1 AND DATALENGTH(Password)=DATALENGTH(@p1)", login.Trim(), password);
         if (users.Rows.Count == 0) return false;
         var r = users.Rows[0];
         role = Convert.ToInt32(r["RoleId"]);
@@ -159,7 +169,7 @@ class Store : Form
         {
             search = Add(this, new TextBox { PlaceholderText = "Поиск по товарам" }, 16, 81, 225, 30);
             supplier = SelectBox(this, 251, 81, 175, Names("Supplier").Prepend("Все поставщики"));
-            sort = SelectBox(this, 437, 81, 198, new[] { "Исходный порядок", "Остаток ↑", "Остаток ↓" });
+            sort = SelectBox(this, 437, 81, 198, new[] { "По умолчанию", "Остаток ↑", "Остаток ↓" });
             ActionButton(this, "Заказы", 650, 77, 125, Orders);
             if (admin) ActionButton(this, "Добавить товар", 785, 77, 178, () => Edit(false, null), true);
             search.TextChanged += (_, _) => Products();
@@ -175,21 +185,29 @@ class Store : Form
     {
         list.SuspendLayout();
         Clear(list);
-        var rows = Query(@"SELECT p.*,s.Name Supplier,m.Name Maker,c.Name Category,sum(st.Qty) Total,
-            group_concat(st.Size || ' × ' || st.Qty, '     ') Sizes FROM Product p
-            JOIN Supplier s ON p.SupplierId=s.Id JOIN Maker m ON p.MakerId=m.Id
-            JOIN Category c ON p.CategoryId=c.Id JOIN Stock st ON st.Article=p.Article GROUP BY p.Article ORDER BY p.rowid").Rows.Cast<DataRow>();
+        var rows = Query(@"SELECT p.*, s.Name Supplier, m.Name Maker,
+            c.Name Category, st.Total, st.Sizes
+            FROM dbo.Product p
+            JOIN dbo.Supplier s ON p.SupplierId=s.Id
+            JOIN dbo.Maker m ON p.MakerId=m.Id
+            JOIN dbo.Category c ON p.CategoryId=c.Id
+            JOIN (SELECT Article, SUM(CAST(Qty AS bigint)) Total,
+                STRING_AGG(CONCAT(CONVERT(nvarchar(max),Size), N' × ',Qty),N'     ')
+                WITHIN GROUP (ORDER BY Size) Sizes
+                FROM dbo.Stock GROUP BY Article) st ON st.Article=p.Article
+            ORDER BY CASE WHEN p.Photo IS NULL OR p.Photo='' THEN 1 ELSE 0 END,
+                TRY_CONVERT(int, LEFT(p.Photo, CHARINDEX('.',p.Photo+'.')-1)),p.Article").Rows.Cast<DataRow>();
         if (staff)
         {
             var words = search.Text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             rows = rows.Where(r => (supplier.SelectedIndex == 0 || supplier.Text == r["Supplier"].ToString()) && words.All(w => string.Join(" ", r.ItemArray).Contains(w, StringComparison.CurrentCultureIgnoreCase)));
-            if (sort.SelectedIndex > 0) rows = rows.OrderBy(r => Convert.ToInt32(r["Total"]) * (sort.SelectedIndex == 1 ? 1 : -1));
+            if (sort.SelectedIndex > 0) rows = rows.OrderBy(r => Convert.ToInt64(r["Total"]) * (sort.SelectedIndex == 1 ? 1 : -1));
         }
         foreach (var r in rows)
         {
             decimal price = Convert.ToDecimal(r["Price"]);
             decimal discount = Convert.ToDecimal(r["Discount"]);
-            var panel = Card(Convert.ToInt32(r["Total"]) == 0 ? Color.LightBlue : discount > 15 ? Color.SeaGreen : Color.White);
+            var panel = Card(Convert.ToInt64(r["Total"]) == 0 ? Color.LightBlue : discount > 15 ? Color.SeaGreen : Color.White);
             Picture(panel, r["Photo"].ToString(), 9, 9, 142, 128);
             Caption(panel, $"{r["Category"]}  /  {r["Name"]}     ·     {r["Article"]}", 166, 5, 555, 28, 14, FontStyle.Bold);
             Caption(panel, r["Description"].ToString(), 166, 33, 553, 42);
@@ -231,9 +249,18 @@ class Store : Form
         ActionButton(this, "Назад к товарам", 16, 77, 190, Catalog);
         if (admin) ActionButton(this, "Добавить заказ", 777, 77, 185, () => Edit(true, null), true);
         list = Add(this, new FlowLayoutPanel { AutoScroll = true, WrapContents = false, FlowDirection = FlowDirection.TopDown }, 12, 122, 964, 510);
-        foreach (DataRow r in Query(@"SELECT o.*,u.FullName,p.Name Address,s.Name Status,group_concat(i.Article || ' × ' || i.Qty, ', ') Items FROM Orders o
-        JOIN UserAccount u ON u.Id=o.UserId JOIN Pickup p ON p.Id=o.PickupId JOIN Status s ON s.Id=o.StatusId
-        JOIN OrderItem i ON o.Id=i.OrderId GROUP BY o.Id ORDER BY o.Id DESC").Rows)
+        foreach (DataRow r in Query(@"SELECT o.Id, CONVERT(char(10),o.Created,23) Created,
+            CONVERT(char(10),o.Delivery,23) Delivery, o.PickupId,o.UserId,o.Code,o.StatusId,
+            u.FullName,p.Name Address,s.Name Status,lines.Items
+            FROM dbo.Orders o
+            JOIN dbo.UserAccount u ON u.Id=o.UserId
+            JOIN dbo.Pickup p ON p.Id=o.PickupId
+            JOIN dbo.Status s ON s.Id=o.StatusId
+            JOIN (SELECT OrderId,
+                STRING_AGG(CONCAT(CONVERT(nvarchar(max),Article),N' × ',Qty),N', ')
+                WITHIN GROUP (ORDER BY Article) Items
+                FROM dbo.OrderItem GROUP BY OrderId) lines ON lines.OrderId=o.Id
+            ORDER BY o.Id DESC").Rows)
         {
             var panel = Card(Color.White);
             Caption(panel, $"Заказ № {r["Id"]}    /    {r["Status"]}     •     {r["FullName"]}", 16, 6, 725, 28, 14, FontStyle.Bold);
@@ -246,16 +273,21 @@ class Store : Form
     }
     static void Atomic(Action changes)
     {
-        Query("BEGIN IMMEDIATE");
+        using var tx = db.BeginTransaction();
+        transaction = tx;
         try
         {
             changes();
-            Query("COMMIT");
+            tx.Commit();
         }
         catch
         {
-            Query("ROLLBACK");
+            if (tx.Connection != null) tx.Rollback();
             throw;
+        }
+        finally
+        {
+            transaction = null;
         }
     }
     void Edit(bool order, DataRow row)
@@ -311,8 +343,11 @@ class Store : Form
                 var key = original;
                 if (row == null)
                 {
-                    Query("INSERT INTO Orders VALUES(NULL,@p0,@p1,@p2,@p3,@p4,@p5)", start, end.ToString("yyyy-MM-dd"), Id(point), Id(customer), number, Id(status));
-                    key = Query("SELECT last_insert_rowid()").Rows[0][0].ToString();
+                    key = Query(@"INSERT INTO dbo.Orders
+                        (Created,Delivery,PickupId,UserId,Code,StatusId)
+                        OUTPUT INSERTED.Id VALUES(@p0,@p1,@p2,@p3,@p4,@p5)",
+                        start, end.ToString("yyyy-MM-dd"), Id(point), Id(customer), number, Id(status))
+                        .Rows[0][0].ToString();
                 }
                 else
                 {
@@ -361,9 +396,15 @@ class Store : Form
                 if (cost <= 0 || off < 0 || off >= 100) throw new Exception("Нужна положительная цена и скидка от 0 до 100 % (не включая 100).");
                 string file = chosen == null ? oldPhoto : Guid.NewGuid() + ".png";
                 if (row == null && Query("SELECT 1 FROM Product WHERE Article=@p0", key).Rows.Count != 0) throw new Exception("Такой артикул уже есть.");
-                Query(@"INSERT INTO Product VALUES(@p0,@p1,@p2,@p3,@p4,@p5,@p6,@p7,@p8,@p9,@p10)
-                ON CONFLICT(Article) DO UPDATE SET Name=@p1,Unit=@p2,Price=@p3,SupplierId=@p4,MakerId=@p5,CategoryId=@p6,Discount=@p7,SizeRange=@p8,Description=@p9,Photo=@p10",
-                key, name.Text.Trim(), unit.Text.Trim(), cost, Id(provider), Id(maker), Id(category), off, range.Text, desc.Text, file);
+                string statement = row == null
+                    ? @"INSERT INTO dbo.Product
+                        (Article,Name,Unit,Price,SupplierId,MakerId,CategoryId,Discount,SizeRange,Description,Photo)
+                        VALUES(@p0,@p1,@p2,@p3,@p4,@p5,@p6,@p7,@p8,@p9,@p10)"
+                    : @"UPDATE dbo.Product SET Name=@p1,Unit=@p2,Price=@p3,
+                        SupplierId=@p4,MakerId=@p5,CategoryId=@p6,Discount=@p7,
+                        SizeRange=@p8,Description=@p9,Photo=@p10 WHERE Article=@p0";
+                Query(statement,
+                    key, name.Text.Trim(), unit.Text.Trim(), cost, Id(provider), Id(maker), Id(category), off, range.Text, desc.Text, file);
                 Query("DELETE FROM Stock WHERE Article=@p0", key);
                 foreach (var (size, qty) in Pairs(sizes.Text))
                 {
@@ -449,6 +490,30 @@ class Store : Form
         f.DrawToBitmap(b, new Rectangle(Point.Empty, f.Size));
         b.Save(Path.Combine(shots, name + ".png"));
     }
+    // Tests use an isolated database and never change the working catalog.
+    static void RunTests()
+    {
+        Directory.CreateDirectory(shots);
+        using var script = typeof(Store).Assembly.GetManifestResourceStream("Store.sql");
+        using var reader = new StreamReader(script);
+        var schema = reader.ReadToEnd().Split("-- Schema and seed")[1];
+        var testDb = "ObuvTest_" + Guid.NewGuid().ToString("N");
+        Query($"CREATE DATABASE [{testDb}]");
+        try
+        {
+            db.ChangeDatabase(testDb);
+            Query(schema);
+            Query("SET XACT_ABORT OFF");
+            using var window = new Store();
+            window.Login();
+            window.Check();
+        }
+        finally
+        {
+            db.ChangeDatabase("master");
+            Query($"DROP DATABASE [{testDb}]");
+        }
+    }
     void Check()
     {
         Show();
@@ -502,14 +567,14 @@ class Store : Form
             });
             throw new Exception("FK");
         }
-        catch (SqliteException ex) when (ex.SqliteErrorCode == 19) { }
-        if (Query("SELECT * FROM Stock").Rows.Count != 50 || Query("PRAGMA foreign_key_check").Rows.Count != 0) throw new Exception("Rollback");
+        catch (SqlException ex) when (ex.Number == 547) { }
+        if (Query("SELECT * FROM Stock").Rows.Count != 50 || Query("DBCC CHECKCONSTRAINTS WITH ALL_CONSTRAINTS").Rows.Count != 0) throw new Exception("Rollback");
         foreach (var test in new[] { (1, 1, 15, 200f, 10f, 6217), (2, 2, 1, 100f, 0f, 453), (3, 1, 15, 200f, 10f, -1), (1, 3, 1, 100f, 0f, -1), (1, 1, 0, 50f, 5f, -1), (1, 1, 1, -1f, 0f, -1), (1, 1, 1, 10f, 100f, -1) })
         {
             int result = Calculation.GetQuantityForOrder(test.Item1, test.Item2, test.Item3, test.Item4, test.Item5);
             if (result != test.Item6) throw new Exception(test + " " + result);
         }
-        File.WriteAllText(Path.Combine(shots, "tests.txt"), "PASS: login, guest, client, manager, admin, products, orders, insert, update, delete, FK rollback, 7 DLL checks");
+        File.WriteAllText(Path.Combine(shots, "tests.txt"), "PASS: SQL Server, login, guest, client, manager, admin, products, orders, insert, update, delete, FK rollback, 7 DLL checks");
         Close();
     }
 }
